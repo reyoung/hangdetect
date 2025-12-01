@@ -1,11 +1,10 @@
-use super::monitor_aspect::MonitorAspect;
-use crate::monitor::LaunchCUDAKernel;
+use super::monitor_aspect::{MonitorAspect, Operation};
 use regex::Regex;
 use std::env;
 use std::sync::OnceLock;
 
 pub trait Filter: Send + Sync {
-    fn filter(&self, launch: &LaunchCUDAKernel) -> bool;
+    fn filter(&self, op: &Operation<'_>) -> bool;
 }
 
 pub fn merge_filter<F, A>(f: F, other: A) -> AspectWithBlock<A, F>
@@ -33,23 +32,17 @@ where
     A: MonitorAspect,
     B: Filter,
 {
-    fn before_call(
-        &self,
-        launch: &LaunchCUDAKernel,
-    ) -> Result<(), crate::monitor::error::MonitorError> {
-        if self.filter.filter(launch) {
-            self.aspect.before_call(launch)
+    fn before_call(&self, op: &Operation<'_>) -> Result<(), crate::monitor::error::MonitorError> {
+        if self.filter.filter(op) {
+            self.aspect.before_call(op)
         } else {
             Ok(())
         }
     }
 
-    fn after_call(
-        &self,
-        launch: &LaunchCUDAKernel,
-    ) -> Result<(), crate::monitor::error::MonitorError> {
-        if self.filter.filter(launch) {
-            self.aspect.after_call(launch)
+    fn after_call(&self, op: &Operation<'_>) -> Result<(), crate::monitor::error::MonitorError> {
+        if self.filter.filter(op) {
+            self.aspect.after_call(op)
         } else {
             Ok(())
         }
@@ -90,26 +83,23 @@ impl KernelNameFilter {
 }
 
 impl Filter for KernelNameFilter {
-    fn filter(&self, launch: &LaunchCUDAKernel) -> bool {
+    fn filter(&self, op: &Operation<'_>) -> bool {
         match &self.regex {
-            Some(regex) => {
-                match launch.func_name() {
-                    Ok(func_name) => {
-                        let name = func_name.display_name();
-                        let matches = regex.is_match(name);
-                        if !matches {
-                            log::debug!("Kernel '{}' filtered out by regex", name);
-                        }
-                        matches
+            Some(regex) => match op.name() {
+                Ok(name) => {
+                    let matches = regex.is_match(&name);
+                    if !matches {
+                        log::debug!("Operation '{}' filtered out by regex", name);
                     }
-                    Err(_) => {
-                        // If we can't get the kernel name, disallow it by default
-                        false
-                    }
+                    matches
                 }
-            }
+                Err(_) => {
+                    // If we can't get the operation name, disallow it by default
+                    false
+                }
+            },
             None => {
-                // No regex specified, allow all kernels
+                // No regex specified, allow all operations
                 true
             }
         }

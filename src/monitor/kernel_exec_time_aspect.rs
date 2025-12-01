@@ -1,15 +1,14 @@
-use super::monitor_aspect::MonitorAspect;
+use super::monitor_aspect::{MonitorAspect, Operation};
 use crate::cuda_funcs::CUDAEvent;
-use crate::monitor::LaunchCUDAKernel;
 use crate::monitor::error::MonitorError;
 use crate::monitor::kernel_exec_time_aspect::QueryResult::Completed;
 use anyhow::anyhow;
 use object_pool::Pool;
-use once_cell::sync::Lazy;
+use once_cell::sync::{Lazy, OnceCell};
 use serde::Serialize;
 use std::cell::RefCell;
 use std::sync::{Arc, Condvar};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use threadpool::ThreadPool;
 
 struct Notification {
@@ -58,6 +57,7 @@ static BASE_EVENT: Lazy<CUDAEvent> = Lazy::new(|| {
 static BASE_INIT_LOCK: Lazy<std::sync::Mutex<()>> = Lazy::new(|| std::sync::Mutex::new(()));
 static BASE_RECORDED: Lazy<std::sync::atomic::AtomicBool> =
     Lazy::new(|| std::sync::atomic::AtomicBool::new(false));
+static BASE_CPU_TIME: OnceCell<SystemTime> = OnceCell::new();
 
 thread_local! {
     static LABEL: RefCell<String> = RefCell::new(String::new());
@@ -95,9 +95,55 @@ fn query_event_with_notification(event: &CUDAEvent, token: &Notification) -> Que
     }
 }
 
+fn record_base_cpu_timestamp_once_when_base_ready() {
+    if BASE_CPU_TIME.get().is_some() {
+        return;
+    }
+
+    // Wait until BASE_EVENT has actually completed on the GPU by synchronizing on it.
+    if let Err(err) = BASE_EVENT.synchronize() {
+        log::error!(
+            "failed to synchronize BASE_EVENT when recording base CPU timestamp: {}",
+            err
+        );
+        return;
+    }
+
+    let now = SystemTime::now();
+    if BASE_CPU_TIME.set(now).is_err() {
+        return;
+    }
+
+    match now.duration_since(UNIX_EPOCH) {
+        Ok(dur) => {
+            let cpu_timestamp_us: u64 =
+                dur.as_secs() * 1_000_000 + (dur.subsec_nanos() as u64 / 1_000);
+            let pid = std::process::id();
+            log::info!(
+                "{}",
+                serde_json::to_string(&LogMessage::Base {
+                    pid,
+                    cpu_timestamp_us,
+                })
+                .expect("Failed to serialize base CPU timestamp")
+            );
+        }
+        Err(err) => {
+            log::warn!(
+                "failed to compute base CPU timestamp (SystemTime before UNIX_EPOCH?): {}",
+                err
+            );
+        }
+    }
+}
+
 #[derive(Serialize, Debug)]
 #[serde(tag = "type", content = "data")]
 enum LogMessage<'a> {
+    Base {
+        pid: u32,
+        cpu_timestamp_us: u64,
+    },
     Start {
         kern_label: &'a str,
         user_label: &'a str,
@@ -196,15 +242,18 @@ impl Drop for EventLogger {
 static EVENT_LOGGER: Lazy<EventLogger> = Lazy::new(|| EventLogger::new());
 
 impl MonitorAspect for KernelExecTimeAspect {
-    fn before_call(&self, launch: &LaunchCUDAKernel) -> Result<(), MonitorError> {
+    fn before_call(&self, op: &Operation<'_>) -> Result<(), MonitorError> {
         // DCL
         if !BASE_RECORDED.load(std::sync::atomic::Ordering::SeqCst) {
             let _guard = BASE_INIT_LOCK.lock().unwrap();
             if !BASE_RECORDED.load(std::sync::atomic::Ordering::SeqCst) {
                 BASE_EVENT
-                    .record(launch.stream())
+                    .record(op.stream())
                     .map_err(MonitorError::CUDAError)?;
                 BASE_RECORDED.store(true, std::sync::atomic::Ordering::SeqCst);
+
+                // Wait for BASE_EVENT to really complete, then record a CPU-side absolute timestamp.
+                record_base_cpu_timestamp_once_when_base_ready();
             }
             drop(_guard);
         }
@@ -222,17 +271,17 @@ impl MonitorAspect for KernelExecTimeAspect {
                 .detach();
 
             event
-                .record(launch.stream())
+                .record(op.stream())
                 .map_err(MonitorError::CUDAError)?;
 
             mut_se.replace(event);
 
-            LABEL.with(|label| label.replace(format!("{}", launch)));
+            LABEL.with(|label| label.replace(format!("{}", op)));
             Ok(())
         })
     }
 
-    fn after_call(&self, launch: &LaunchCUDAKernel) -> Result<(), MonitorError> {
+    fn after_call(&self, op: &Operation<'_>) -> Result<(), MonitorError> {
         let mut ev = START_EVENT.replace(None);
         if ev.is_none() {
             return Err(MonitorError::Internal(anyhow!("START_EVENT is not set")));
@@ -242,7 +291,7 @@ impl MonitorAspect for KernelExecTimeAspect {
         let (_, end) = EVENT_POOL
             .pull(|| CUDAEvent::new().expect("Failed to create CUDAEvent"))
             .detach();
-        end.record(launch.stream())
+        end.record(op.stream())
             .map_err(MonitorError::CUDAError)?;
 
         let label = LABEL.replace(String::new());
